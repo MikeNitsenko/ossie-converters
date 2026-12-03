@@ -40,12 +40,14 @@ from ._common import (
     AGG_TO_OSSIE_FUNC,
     AGG_TO_RESULT_DATATYPE,
     CALCULATED_MEASURE_TYPES,
+    CUBE_TO_OSSIE_CARDINALITY,
     DEFAULT_MODEL_NAME,
     DIALECT_ANSI,
     DIALECT_OSSIE_SQL,
     DATATYPE_TO_DIM_TYPE,
     DIM_TYPE_TO_DATATYPE,
     JINJA_RE,
+    OSSIE_TO_CUBE_CARDINALITY,
     OSSIE_VERSION,
     SQL_DIALECT_READERS,
     ConversionError,
@@ -117,17 +119,6 @@ _DIM_NATIVE_KEYS = frozenset({
 _MEASURE_NATIVE_KEYS = frozenset({
     "name", "sql", "type", "filters", "title", "description", "meta",
 })
-
-# `relationship` values, normalized. Cube accepts the legacy `belongsTo` /
-# `hasMany` / `hasOne` spellings alongside the modern ones, in either case style.
-_RELATIONSHIP_ALIASES = {
-    "belongs_to": "many_to_one",
-    "many_to_one": "many_to_one",
-    "has_many": "one_to_many",
-    "one_to_many": "one_to_many",
-    "has_one": "one_to_one",
-    "one_to_one": "one_to_one",
-}
 
 def convert_cube_to_ossie(files, model_name=None, view=None, strict_fanout=False,
                          *, source_dialect=None, default_catalog=None, default_schema=None,
@@ -672,14 +663,8 @@ def _the_view_is_the_generated_one(model, cubes, views, view_paths, mapped_name,
 def _fanned_out_datasets(relationships, extra_joins=None):
     """{dataset: the phrase naming what fans it out} for datasets a join multiplies.
 
-    A dataset on the `to` (one) side of a many-to-one join is fanned out by rows from
-    the `from` (many) side. A **one-to-one** join multiplies neither side, so it is
-    excluded -- otherwise a perfectly safe `sum` on either side would be refused
-    under strict fan-out mode. The cardinality comes from the stash Cube's join left
-    behind, in normalized form, so `one_to_one` and the legacy `has_one` both count.
-
-    A hand-authored Ossie relationship carries no Cube cardinality, and Ossie's own
-    `from`/`to` says only many/one -- so it keeps the conservative assumption.
+    The one side is multiplied by rows from the many side. Older Cube imports
+    always put the many side in `from` and stashed one-to-one joins separately.
 
     `extra_joins` holds the joins with no Ossie relationship form, parked on their
     declaring cube. They fan out exactly as much as the ones that converted: a
@@ -687,8 +672,7 @@ def _fanned_out_datasets(relationships, extra_joins=None):
     Cube will make. Reading fan-out off `relationships` alone let a metric escape the
     check for the very reason it most deserved it -- a `many_to_one` whose predicate
     reads a computed member converted with no warning at all, and `--strict-fanout`
-    accepted the model it exists to refuse. Orientation is normalized the way
-    `_convert_joins` does, since the parked entry keeps the raw join.
+    accepted the model it exists to refuse.
 
     The value is a whole phrase rather than a bare name because a parked join has no
     Ossie relationship to name. A dataset fanned out by both is attributed to the
@@ -698,19 +682,23 @@ def _fanned_out_datasets(relationships, extra_joins=None):
     for cname, parked in (extra_joins or {}).items():
         for item in parked:
             join = item["join"]
-            rel_type = _RELATIONSHIP_ALIASES.get(snake(join["relationship"]))
-            if rel_type == "one_to_one":
+            cardinality = CUBE_TO_OSSIE_CARDINALITY.get(snake(join["relationship"]))
+            if cardinality == "OneToOne":
                 continue
             target = join["name"]
-            # The one side is the target, except that a one-to-many flips it onto
-            # the declaring cube -- the same swap `_convert_joins` makes.
-            fanned = cname if rel_type == "one_to_many" else target
+            fanned = cname if cardinality == "OneToMany" else target
             out[fanned] = f"the unconvertible join '{cname}' -> '{target}'"
     for rel in relationships:
-        declared = read_stash(rel).get("relationship")
-        if declared and _RELATIONSHIP_ALIASES.get(snake(declared)) == "one_to_one":
+        cardinality = rel.get("cardinality")
+        if cardinality is None:
+            if CUBE_TO_OSSIE_CARDINALITY.get(
+                snake(read_stash(rel).get("relationship"))
+            ) == "OneToOne":
+                cardinality = "OneToOne"
+        if cardinality == "OneToOne":
             continue
-        out[rel["to"]] = f"relationship '{rel['name']}'"
+        fanned = rel["from"] if cardinality == "OneToMany" else rel["to"]
+        out[fanned] = f"relationship '{rel['name']}'"
     return out
 
 
@@ -1234,9 +1222,7 @@ def _convert_geo_dimension(cname, dname, dim, issues, source_dialect=None):
 def _convert_joins(cubes, skipped_files, issues, fields, *, set_aside=None):
     """Turn every cube's `joins` into Ossie relationships.
 
-    Ossie's `from` is always the many side. A `many_to_one` join declared on cube
-    A points A(many) -> B(one) directly; a `one_to_many` join is flipped, and the
-    declared side and type are stashed so export restores the original.
+    The declaring cube becomes `from`, and cardinality is relative to that side.
 
     `skipped_files` names the input files that held no convertible cube, and
     `set_aside` maps each cube whose source has no static form to the reason, so a
@@ -1263,8 +1249,8 @@ def _convert_joins(cubes, skipped_files, issues, fields, *, set_aside=None):
                     f"{what}: '{target}' is not a cube in this model"
                     + skipped_files_hint(target, skipped_files))
             raw_rel = snake(require_str(join, "relationship", what))
-            rel_type = _RELATIONSHIP_ALIASES.get(raw_rel)
-            if rel_type is None:
+            cardinality = CUBE_TO_OSSIE_CARDINALITY.get(raw_rel)
+            if cardinality is None:
                 raise ConversionError(
                     f"{what}: unknown relationship '{join['relationship']}'")
             sql = require_str(join, "sql", what)
@@ -1279,29 +1265,9 @@ def _convert_joins(cubes, skipped_files, issues, fields, *, set_aside=None):
                       fields[target].column(b) if b_raw else fields[target].member(b))
                      for (a, a_raw), (b, b_raw) in pairs]
 
-            from_cube, to_cube = cname, target
-            from_cols = [p[0] for p in pairs]
-            to_cols = [p[1] for p in pairs]
-            # A `many_to_one` join declared on the many side is exactly what Ossie's
-            # `from`(many) -> `to`(one) already says, so nothing is stashed for the
-            # common case. Only an orientation Ossie cannot express on its own --
-            # one_to_many (flipped) or one_to_one (no many side) -- needs recording.
             stash = {}
-            # Testing the *declared* spelling, not the normalized one: a legacy
-            # `belongsTo` normalizes to many_to_one but has to come back spelled the
-            # way it was written, while the modern spelling costs no stash entry.
-            if raw_rel != "many_to_one":
-                stash["declared_on"] = cname
+            if raw_rel != OSSIE_TO_CUBE_CARDINALITY[cardinality]:
                 stash["relationship"] = raw_rel
-            if rel_type == "one_to_many":
-                from_cube, to_cube = to_cube, from_cube
-                from_cols, to_cols = to_cols, from_cols
-            elif rel_type == "one_to_one":
-                # Neither side multiplies, so Ossie's many/one orientation is not
-                # meaningful; the declared orientation is kept.
-                issues.add(IssueType.PARKED_IN_META, what,
-                           "one_to_one has no Ossie orientation; the declared "
-                           "orientation is kept and the type preserved")
             if sql != _rebuild_join_sql(target, pairs):
                 stash["sql"] = sql
             for key, value in join.items():
@@ -1311,14 +1277,15 @@ def _convert_joins(cubes, skipped_files, issues, fields, *, set_aside=None):
             # Ossie relationship names are unique per model; several joins between
             # one cube pair would generate the same `<from>_to_<to>`, so repeats
             # are suffixed. Export never reads the name, so this stays lossless.
-            name = f"{from_cube}_to_{to_cube}"
+            name = f"{cname}_to_{target}"
             base, k = name, 2
             while name in taken:
                 name, k = f"{base}_{k}", k + 1
             taken.add(name)
 
-            rel = {"name": name, "from": from_cube, "to": to_cube,
-                   "from_columns": from_cols, "to_columns": to_cols}
+            rel = {"name": name, "from": cname, "to": target,
+                   "from_columns": [a for a, _ in pairs],
+                   "to_columns": [b for _, b in pairs], "cardinality": cardinality}
             if "sql" in stash:
                 stash["field_binding"] = relationship_binding(
                     rel, {n: registry.dataset for n, registry in fields.items()})

@@ -937,11 +937,12 @@ def test_a_struct_path_is_attributed_to_its_dataset_for_fanout():
 
 def test_a_one_to_one_join_multiplies_nothing():
     text = _FANOUT.replace("relationship: many_to_one", "relationship: one_to_one")
+    text = text.replace("{CUBE}.user_id = {users}.id", "{CUBE}.id = {users}.id")
     out, _, issues = _project(text)
     assert not issues.of_type(IssueType.FANOUT_UNSAFE_METRIC)
-    # The Cube cardinality survives, since Ossie's many/one orientation cannot say it.
-    assert stash_of(model_of(out)["relationships"][0]) == {
-        "declared_on": "orders", "relationship": "one_to_one"}
+    rel = model_of(out)["relationships"][0]
+    assert rel["cardinality"] == "OneToOne"
+    assert stash_of(rel) == {}
 
 
 # --- source -----------------------------------------------------------------------
@@ -986,7 +987,8 @@ views:
     out, source, _ = _project(text)
     assert source == "users"
     rel = model_of(out)["relationships"][0]
-    assert (rel["from"], rel["to"]) == ("orders", "users")
+    assert (rel["from"], rel["to"], rel["cardinality"]) == (
+        "users", "orders", "OneToMany")
     # Re-rooting at `orders` multiplies nothing selected: `users` becomes one per row.
     _, source, _ = _project(text, source="orders")
     assert source == "orders"

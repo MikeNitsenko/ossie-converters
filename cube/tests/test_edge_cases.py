@@ -35,7 +35,7 @@ from ossie_cube import (
     IssueType,
     convert_ossie_to_cube,
 )
-from ossie_cube._common import dump_yaml
+from ossie_cube._common import dump_yaml, write_stash
 
 
 def _files(**named):
@@ -630,15 +630,67 @@ _ONE_TO_MANY = _files(m=(
 ))
 
 
-def test_one_to_many_is_flipped_back_onto_its_original_cube():
-    """Ossie's `from` is always the many side, so import flips a one_to_many. Export
-    has to flip it back -- onto `users`, not `orders`."""
-    _, back, _ = _roundtrip(_ONE_TO_MANY)
+def test_legacy_one_to_many_restores_its_original_cube():
+    ossie, _ = convert_cube_to_ossie(_ONE_TO_MANY)
+    model = model_of(ossie)
+    _legacy_one_to_many(model["relationships"][0], "users")
+    back, _ = convert_ossie_to_cube(dump_yaml(model))
     cubes = by_name(parse(back["model/cubes/m.yml"])["cubes"])
     assert cubes["users"]["joins"] == [{
         "name": "orders", "sql": "{CUBE}.id = {orders}.user_id",
         "relationship": "one_to_many"}]
     assert "joins" not in cubes["orders"]
+
+
+def _legacy_one_to_many(rel, declared_on):
+    """Spell the relationship the way the old converter stored it."""
+    rel.pop("cardinality")
+    rel["from"], rel["to"] = rel["to"], rel["from"]
+    rel["from_columns"], rel["to_columns"] = rel["to_columns"], rel["from_columns"]
+    write_stash(rel, {"declared_on": declared_on, "relationship": "one_to_many"})
+
+
+def test_explicit_one_to_many_preserves_the_one_side_for_fanout():
+    model = """
+    version: 0.3.0.dev0
+    name: sales
+    datasets:
+      - name: customers
+        source: public.customers
+        primary_key: [customer_key]
+        fields:
+          - {name: customer_key, expression: {sql: id}, datatype: Integer}
+        metrics:
+          - {name: total_credit, expression: {sql: SUM(source.credit_limit)}}
+      - name: orders
+        source: public.orders
+        primary_key: [order_id]
+        fields:
+          - {name: order_id, expression: {sql: id}, datatype: Integer}
+          - {name: buyer_id, expression: {sql: customer_id}, datatype: Integer}
+        metrics:
+          - {name: total_amount, expression: {sql: SUM(source.amount)}}
+    relationships:
+      - name: customer_orders
+        from: customers
+        to: orders
+        from_columns: [customer_key]
+        to_columns: [buyer_id]
+        cardinality: OneToMany
+        nonportable_extensions:
+          - vendor_name: CUBE
+            data: {_v: 1, declared_on: orders, relationship: one_to_one}
+    """
+    files, _ = convert_ossie_to_cube(model)
+    customer = parse(files["model/cubes/customers.yml"])["cubes"][0]
+    assert customer["joins"] == [{
+        "name": "orders", "relationship": "one_to_many",
+        "sql": "{CUBE.customer_key} = {orders.buyer_id}"}]
+    assert "joins" not in parse(files["model/cubes/orders.yml"])["cubes"][0]
+    returned, issues = convert_cube_to_ossie(files)
+    assert model_of(returned)["relationships"][0]["cardinality"] == "OneToMany"
+    assert [i.element_name for i in issues.of_type(IssueType.FANOUT_UNSAFE_METRIC)] == [
+        "customers.total_credit"]
 
 
 @pytest.mark.parametrize("declared", ["one_to_one", "hasOne", "has_one"])
@@ -783,8 +835,8 @@ def test_one_to_one_keeps_its_declared_orientation():
     ossie, issues = convert_cube_to_ossie(files)
     rel = model_of(ossie)["relationships"][0]
     assert (rel["from"], rel["to"]) == ("users", "orders")
-    assert any("one_to_one" in i.detail for i in issues.of_type(
-        IssueType.PARKED_IN_META))
+    assert rel["cardinality"] == "OneToOne"
+    assert not issues.of_type(IssueType.PARKED_IN_META)
     _, back, _ = _roundtrip(files)
     assert parse_files(back) == parse_files(files)
 
@@ -809,8 +861,7 @@ def test_legacy_relationship_spellings_are_accepted_and_kept_semantically(
 
 
 def test_two_joins_between_one_pair_get_distinct_relationship_names():
-    """Ossie relationship names are unique per model, so a second join between the
-    same two cubes is suffixed rather than colliding."""
+    """Relationships declared on opposite cubes keep distinct names."""
     files = _files(m=(
         "cubes:\n"
         "  - name: orders\n"
@@ -828,7 +879,7 @@ def test_two_joins_between_one_pair_get_distinct_relationship_names():
     ))
     ossie, _ = convert_cube_to_ossie(files)
     names = [r["name"] for r in model_of(ossie)["relationships"]]
-    assert names == ["orders_to_users", "orders_to_users_2"]
+    assert names == ["orders_to_users", "users_to_orders"]
 
 
 def test_unconvertible_join_is_restored_at_its_original_position():
@@ -3080,14 +3131,18 @@ def test_a_metric_pinned_to_a_renamed_cube_is_rehomed_not_dropped():
             if "no longer has" in i.detail] == ["metric 'ltv_sum'"]
 
 
-def test_a_join_declared_on_a_renamed_cube_does_not_keep_its_cardinality():
+def test_a_legacy_join_declared_on_a_renamed_cube_drops_stale_orientation():
     """`declared_on` restores which side a one_to_many was written on. Compared raw
     against the current cube names it simply failed to match after a rename, so the
     orientation fell back to Ossie's own while the recorded `one_to_many` was kept --
     the one combination that is wrong both ways, reversing which side multiplies.
     Both records name the same vanished cube, so neither survives."""
     ossie = _renamed_dataset(_CROSS_CUBE_MEASURE, "orders", "orders2")
-    back, issues = convert_ossie_to_cube(ossie)
+    model = model_of(ossie)
+    rel = model["relationships"][0]
+    _legacy_one_to_many(rel, "orders")
+    rel["name"] = "users_to_orders"
+    back, issues = convert_ossie_to_cube(dump_yaml(model))
     cubes = by_name([c for t in back.values() for c in parse(t).get("cubes", [])])
     # Ossie's `from` is the many side, so its own reading is many_to_one on `users`.
     assert cubes["users"]["joins"] == [{

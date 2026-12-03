@@ -40,6 +40,7 @@ from collections import deque
 from itertools import pairwise
 
 from ._common import (
+    CUBE_TO_OSSIE_CARDINALITY,
     _CUBE_REF_RE,
     OSSIE_VERSION,
     VENDOR,
@@ -63,7 +64,6 @@ from .cube_to_ossie import (
     _CUBE_NATIVE_KEYS,
     _DIM_NATIVE_KEYS,
     _MEASURE_NATIVE_KEYS,
-    _RELATIONSHIP_ALIASES,
     _ai_context_from_meta,
     _as_named_list,
     _build_model,
@@ -99,8 +99,6 @@ _SELF_REFS = ("CUBE", "TABLE")
 # import's stash rebuilds the original Cube member, naming members that are not here.
 _PUBLISHED_MEMBER_KEYS = ("dim_type", "format", "currency", "title")
 
-# The declared Cube cardinality, which Ossie's many/one orientation cannot carry.
-_PUBLISHED_JOIN_KEYS = ("declared_on", "relationship")
 
 # Presentation keys a view `includes` entry may override, and a member carries along.
 _PRESENTATION_KEYS = ("format", "currency")
@@ -830,10 +828,10 @@ def _multiplied_from(root, tree):
     """The datasets reached from `root` through at least one one-to-many step."""
     neighbours = {name: [] for name in tree.order}
     for child, (parent, join) in tree.parent.items():
-        kind = _RELATIONSHIP_ALIASES.get(snake(join.get("relationship") or ""))
+        cardinality = CUBE_TO_OSSIE_CARDINALITY.get(snake(join.get("relationship") or ""))
         # (to, multiplies-rows-when-walked-this-way)
-        neighbours[parent].append((child, kind == "one_to_many"))
-        neighbours[child].append((parent, kind == "many_to_one"))
+        neighbours[parent].append((child, cardinality == "OneToMany"))
+        neighbours[child].append((parent, cardinality == "ManyToOne"))
     multiplied, queue, seen = set(), deque([(root, False)]), {root}
     while queue:
         current, fanned = queue.popleft()
@@ -1188,8 +1186,7 @@ def _publish_surface(model, resolver, reduced, cubes, members, issues,
                 model.setdefault("metrics", []).append(metric)
 
     for rel in model.get("relationships") or []:
-        stash = read_stash(rel)
-        _set_stash(rel, {k: stash[k] for k in _PUBLISHED_JOIN_KEYS if k in stash})
+        _set_stash(rel, {})
     _set_stash(model, {})
 
 

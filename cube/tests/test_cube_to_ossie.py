@@ -159,15 +159,11 @@ def test_many_to_one_join_becomes_a_relationship(model_a):
     assert rel["to"] == "users"
     assert rel["from_columns"] == ["user_id"]
     assert rel["to_columns"] == ["id"]
-    # Nothing is stashed: a many_to_one join declared on the many side is exactly
-    # what `from`(many) -> `to`(one) already says, so recording it again would only
-    # add a custom_extension for every other converter to warn about and discard.
+    assert rel["cardinality"] == "ManyToOne"
     assert stash_of(rel) == {}
 
 
-def test_one_to_many_join_is_flipped_to_many_side_first():
-    """Ossie's `from` is always the many side, so a join declared as one_to_many on
-    the one side is flipped -- and the declared orientation stashed."""
+def test_one_to_many_join_keeps_its_declaring_side():
     files = {
         "model/cubes/m.yml": (
             "cubes:\n"
@@ -192,12 +188,12 @@ def test_one_to_many_join_is_flipped_to_many_side_first():
     }
     out, _ = convert_cube_to_ossie(files)
     rel = model_of(out)["relationships"][0]
-    assert rel["from"] == "orders"
-    assert rel["to"] == "users"
-    assert rel["from_columns"] == ["user_id"]
-    assert rel["to_columns"] == ["id"]
-    assert stash_of(rel)["relationship"] == "one_to_many"
-    assert stash_of(rel)["declared_on"] == "users"
+    assert rel["from"] == "users"
+    assert rel["to"] == "orders"
+    assert rel["from_columns"] == ["id"]
+    assert rel["to_columns"] == ["user_id"]
+    assert rel["cardinality"] == "OneToMany"
+    assert stash_of(rel) == {}
 
 
 def test_non_equi_join_is_preserved_not_guessed_at():

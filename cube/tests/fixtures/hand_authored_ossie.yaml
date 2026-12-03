@@ -90,6 +90,7 @@ relationships:
   - customer_id
   to_columns:
   - id
+  cardinality: ManyToOne
 metrics:
 - name: total_revenue
   expression:

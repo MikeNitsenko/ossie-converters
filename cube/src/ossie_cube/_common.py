@@ -39,6 +39,19 @@ from .converter_issues import IssueType
 # Ossie semantic model spec version this converter targets (see core-spec).
 OSSIE_VERSION = "0.3.0.dev0"
 
+# Cube accepts legacy relationship names alongside the modern spellings.
+OSSIE_TO_CUBE_CARDINALITY = {
+    "ManyToOne": "many_to_one",
+    "OneToMany": "one_to_many",
+    "OneToOne": "one_to_one",
+}
+CUBE_TO_OSSIE_CARDINALITY = {
+    **{value: key for key, value in OSSIE_TO_CUBE_CARDINALITY.items()},
+    "belongs_to": "ManyToOne",
+    "has_many": "OneToMany",
+    "has_one": "OneToOne",
+}
+
 # Vendor id used for the `nonportable_extensions` stash.
 VENDOR = "CUBE"
 

@@ -181,10 +181,14 @@ def test_legacy_primary_key_keeps_the_model_metric_name_available():
     assert_declared(yaml.safe_load(returned))
 
 
-@pytest.mark.parametrize("relationship", ["many_to_one", "one_to_many", "one_to_one"])
+@pytest.mark.parametrize(("relationship", "cardinality"), [
+    ("many_to_one", "ManyToOne"),
+    ("one_to_many", "OneToMany"),
+    ("one_to_one", "OneToOne"),
+])
 @pytest.mark.parametrize("raw", [False, True])
 def test_native_joins_choose_declared_aliases_and_preserve_orientation(
-    relationship, raw
+    relationship, cardinality, raw
 ):
     own = "{CUBE}.customer_id" if raw else "{CUBE.customer_key}"
     other = "{customers}.id" if raw else "{customers.customer_key}"
@@ -224,7 +228,7 @@ def test_native_joins_choose_declared_aliases_and_preserve_orientation(
             },
         ]
     }
-    if relationship == "one_to_many":
+    if relationship != "many_to_one":
         native["cubes"][0]["dimensions"][0].pop("primary_key")
         native["cubes"][0]["dimensions"][1]["primary_key"] = True
     files = {"model.yml": yaml.safe_dump(native)}
@@ -234,6 +238,8 @@ def test_native_joins_choose_declared_aliases_and_preserve_orientation(
         assert_declared(model)
         assert_ossie_is_valid(returned)
         rel = model["relationships"][0]
+        assert (rel["from"], rel["to"], rel["cardinality"]) == (
+            "orders", "customers", cardinality)
         assert rel["from_columns"] == rel["to_columns"] == ["customer_key"]
         back = export(model)
         assert parse_files(back) == parse_files(files)

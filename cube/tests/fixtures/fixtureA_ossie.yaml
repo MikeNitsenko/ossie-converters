@@ -32,6 +32,7 @@ relationships:
   - user_id
   to_columns:
   - id
+  cardinality: ManyToOne
 datasets:
 - name: orders
   source: public.orders

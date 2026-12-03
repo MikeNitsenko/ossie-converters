@@ -41,11 +41,13 @@ from ._common import (
     AGG_TO_RESULT_DATATYPE,
     BACKTICK_DIALECTS,
     CALCULATED_MEASURE_TYPES,
+    CUBE_TO_OSSIE_CARDINALITY,
     DATATYPE_TO_DIM_TYPE,
     DEFAULT_DATATYPE_FOR_CUBE_TYPE,
     DEFAULT_MODEL_NAME,
     DIALECT_ANSI,
     DIALECT_OSSIE_SQL,
+    OSSIE_TO_CUBE_CARDINALITY,
     OSSIE_VERSION,
     SQL_DIALECT_READERS,
     ConversionError,
@@ -80,6 +82,7 @@ from ._common import (
     require_str,
     safe_relative_path,
     sanitize_name,
+    snake,
     synonyms_of,
     uncollided_view_name,
     unescape_braces_from_cube,
@@ -1144,9 +1147,9 @@ def _stashed_segment_names(stash):
 def _build_joins(relationships, cube_names, issues, datasets, plan):
     """Group Ossie relationships into per-cube `joins` lists.
 
-    A stashed `declared_on`/`relationship` restores the original declaring side and
-    type. A hand-authored relationship is declared on its `from` (many) cube as
-    `many_to_one`, which is the orientation Ossie already guarantees.
+    An explicit cardinality is relative to `from`, which declares the Cube join.
+    For older documents, `declared_on` and `relationship` can restore a Cube join
+    that was stored with the many side first.
 
     Returns (joins_by_cube, parked_by_cube). A Cube join entry takes only
     name/sql/relationship, so a relationship's foreign-vendor extensions have nowhere
@@ -1188,7 +1191,22 @@ def _build_joins(relationships, cube_names, issues, datasets, plan):
         from_cube = cube_names[rel["from"]]
         to_cube = cube_names[rel["to"]]
         declared_on = stash.get("declared_on")
-        relationship = stash.get("relationship", "many_to_one")
+        saved_type = stash.get("relationship", "many_to_one")
+        saved_sql_matches_side = True
+        if "cardinality" in rel:
+            cardinality = rel["cardinality"]
+            if not isinstance(cardinality, str) or cardinality not in OSSIE_TO_CUBE_CARDINALITY:
+                raise ConversionError(
+                    f"Relationship '{rname}': invalid cardinality {cardinality!r}; "
+                    "expected ManyToOne, OneToMany, or OneToOne")
+            saved_sql_matches_side = declared_on in (None, from_cube)
+            relationship = OSSIE_TO_CUBE_CARDINALITY[cardinality]
+            if (saved_sql_matches_side and isinstance(saved_type, str)
+                    and CUBE_TO_OSSIE_CARDINALITY.get(snake(saved_type)) == cardinality):
+                relationship = saved_type
+            declared_on = None
+        else:
+            relationship = saved_type
         if declared_on is not None and declared_on not in (from_cube, to_cube):
             # The stash names a cube this relationship no longer touches -- the dataset
             # was renamed after import. Orientation then quietly fell back to the
@@ -1204,18 +1222,16 @@ def _build_joins(relationships, cube_names, issues, datasets, plan):
                 f"'{relationship}' cardinality are both dropped for Ossie's own "
                 f"many-to-one reading")
             declared_on, relationship = None, "many_to_one"
+            saved_sql_matches_side = False
 
         if declared_on == to_cube:
-            # The import flipped a one_to_many (or kept a one_to_one) declared on
-            # the other side; flip back to the original orientation.
-            own, other = to_cube, from_cube
+            own_ds, other_ds = rel["to"], rel["from"]
             own_cols, other_cols = to_cols, from_cols
         else:
-            own, other = from_cube, to_cube
+            own_ds, other_ds = rel["from"], rel["to"]
             own_cols, other_cols = from_cols, to_cols
 
-        own_ds = rel["to"] if declared_on == to_cube else rel["from"]
-        other_ds = rel["from"] if declared_on == to_cube else rel["to"]
+        own, other = cube_names[own_ds], cube_names[other_ds]
         ds = datasets[own_ds]
         if (not plan[own].primary_key and plan[own].dropped
                 and (ds.get("primary_key") or ds.get("unique_keys"))):
@@ -1246,12 +1262,14 @@ def _build_joins(relationships, cube_names, issues, datasets, plan):
         generated_sql = " AND ".join(
             reference(own_ds, a) + " = " + reference(other_ds, b)
             for a, b in zip(own_cols, other_cols))
-        unchanged = ("field_binding" not in stash
-                     or stash["field_binding"] == relationship_binding(rel, datasets))
+        unchanged = saved_sql_matches_side and (
+            "field_binding" not in stash
+            or stash["field_binding"] == relationship_binding(rel, datasets))
         join["sql"] = stash["sql"] if "sql" in stash and unchanged else generated_sql
         if "sql" in stash and not unchanged:
             issues.add(IssueType.APPROXIMATED, f"relationship '{rname}'",
-                       "declared field bindings changed; regenerated the native join SQL")
+                       "declaring side or declared field bindings changed; "
+                       "regenerated the native join SQL")
         for key, value in stash.items():
             if key not in ("declared_on", "relationship", "sql", "field_binding"):
                 join[key] = value
